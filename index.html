@@ -13,7 +13,11 @@ header{padding:28px 20px 8px;text-align:center}header img{width:72px;height:72px
 h1{margin:8px 0 4px;font-size:34px}h1 span{color:var(--acc2)}
 .sub{color:var(--mut);max-width:680px;margin:0 auto;line-height:1.5}
 main{max-width:1080px;margin:0 auto;padding:20px}
-#drop{border:2px dashed var(--line);border-radius:18px;padding:44px 20px;text-align:center;background:var(--card);cursor:pointer;transition:.15s}
+#drop{display:block;border:2px dashed var(--line);border-radius:18px;padding:44px 20px;text-align:center;background:var(--card);cursor:pointer;transition:.15s;-webkit-tap-highlight-color:transparent}
+#drop:active{border-color:var(--acc2)}
+.pick{display:inline-block;margin-top:14px;background:var(--acc);color:#fff;border-radius:10px;padding:12px 22px;font-weight:700;font-size:17px}
+.sr{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
+.hint{color:var(--mut);font-size:13px;text-align:center;margin:8px 0 0}
 #drop.over{border-color:var(--acc2);background:#1d2a3a}
 #drop b{font-size:20px}#drop p{color:var(--mut);margin:6px 0 0}
 .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:16px 0}
@@ -47,11 +51,13 @@ Drop the whole pack here. PackFix removes the fake background, trims, resizes to
 and gives you a clean ZIP with a sprite sheet + contact sheet. <b>Everything runs in your browser — nothing is uploaded.</b></p>
 </header>
 <main>
-<div id="drop" tabindex="0" role="button" aria-label="Drop images here or click to choose">
-<b>Drop your AI images here</b>
-<p>or click to choose — PNG / JPG / WebP, as many as you like</p>
-</div>
-<input type="file" id="file" accept="image/*" multiple hidden>
+<label id="drop" for="file">
+<b>Tap here to choose your AI images</b>
+<p>PNG / JPG / WebP — as many as you like. On a computer you can also drop files here.</p>
+<span class="pick">Choose images</span>
+</label>
+<input type="file" id="file" class="sr" accept="image/*" multiple>
+<p class="hint">If tapping does nothing inside an app's built-in browser, open this page in Chrome.</p>
 
 <div class="bar">
 <label>Output size
@@ -105,17 +111,21 @@ function removeBackground(data,w,h){
     if(isCheckerPixel(r,g,b)) return true;
     return corners.some(c=>isNearColor(r,g,b,c,26));
   };
-  const seen=new Uint8Array(w*h), stack=[];
-  for(let x=0;x<w;x++){stack.push([x,0],[x,h-1]);}
-  for(let y=0;y<h;y++){stack.push([0,y],[w-1,y]);}
+  const seen=new Uint8Array(w*h);
+  const stack=new Int32Array(w*h); let sp=0;
+  for(let x=0;x<w;x++){stack[sp++]=x;stack[sp++]=(h-1)*w+x;}
+  for(let y=0;y<h;y++){stack[sp++]=y*w;stack[sp++]=y*w+w-1;}
   let removed=0;
-  while(stack.length){
-    const [x,y]=stack.pop();
-    if(x<0||y<0||x>=w||y>=h) continue;
-    const p=y*w+x; if(seen[p]) continue; seen[p]=1;
+  while(sp>0){
+    const p=stack[--sp];
+    if(seen[p]) continue; seen[p]=1;
+    const x=p%w, y=(p/w)|0;
     if(!bgLike(x,y)) continue;
     out[p*4+3]=0; removed++;
-    stack.push([x+1,y],[x-1,y],[x,y+1],[x,y-1]);
+    if(x+1<w)stack[sp++]=p+1;
+    if(x>0)stack[sp++]=p-1;
+    if(y+1<h)stack[sp++]=p+w;
+    if(y>0)stack[sp++]=p-w;
   }
   /* enclosed checker holes (e.g. between arm and body): clear checker pixels
      that are not reachable but form large regions — simple pass: any remaining
@@ -193,12 +203,12 @@ function makeZip(files){ /* files: [{name, bytes:Uint8Array}] */
 const $=id=>document.getElementById(id);
 const items=[]; /* {name, srcCanvas, outCanvas, tags[]} */
 const drop=$("drop"), fileInput=$("file");
-drop.addEventListener("click",()=>fileInput.click());
+/* label[for=file] opens the picker natively — reliable on phones */
 drop.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" ")fileInput.click();});
 ["dragover","dragenter"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add("over");}));
 ["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove("over");}));
 drop.addEventListener("drop",e=>addFiles(e.dataTransfer.files));
-fileInput.addEventListener("change",()=>addFiles(fileInput.files));
+fileInput.addEventListener("change",()=>{addFiles(fileInput.files);fileInput.value="";});
 $("size").addEventListener("change",reprocessAll);
 $("fit").addEventListener("change",reprocessAll);
 $("prefix").addEventListener("input",render);
@@ -207,19 +217,47 @@ $("zip").addEventListener("click",downloadZip);
 
 function status(msg){$("status").textContent=msg;}
 
-async function addFiles(fileList){
-  const files=[...fileList].filter(f=>f.type.startsWith("image/"));
-  if(!files.length){status("No image files found in that drop.");return;}
-  status(`Processing ${files.length} image(s)…`);
-  for(const f of files){
-    try{
-      const bmp=await createImageBitmap(f);
-      const c=document.createElement("canvas");c.width=bmp.width;c.height=bmp.height;
-      c.getContext("2d").drawImage(bmp,0,0);
-      items.push({name:f.name,src:c,out:null,tags:[]});
-    }catch(err){ status(`Could not read ${f.name}`); }
+const MAX_DIM=1024; /* phone-safe: big gallery photos are shrunk before processing */
+async function loadImageCanvas(file){
+  let bmp=null;
+  if(window.createImageBitmap){
+    try{ bmp=await createImageBitmap(file,{imageOrientation:"from-image"}); }
+    catch(e){ try{ bmp=await createImageBitmap(file); }catch(e2){} }
   }
-  reprocessAll();
+  if(!bmp){ /* fallback for browsers without createImageBitmap */
+    bmp=await new Promise((res,rej)=>{
+      const url=URL.createObjectURL(file), img=new Image();
+      img.onload=()=>{URL.revokeObjectURL(url);res(img);};
+      img.onerror=()=>{URL.revokeObjectURL(url);rej(new Error("decode"));};
+      img.src=url;
+    });
+  }
+  const scale=Math.min(1,MAX_DIM/Math.max(bmp.width,bmp.height));
+  const c=document.createElement("canvas");
+  c.width=Math.max(1,Math.round(bmp.width*scale));
+  c.height=Math.max(1,Math.round(bmp.height*scale));
+  c.getContext("2d").drawImage(bmp,0,0,c.width,c.height);
+  if(bmp.close)bmp.close();
+  return c;
+}
+async function addFiles(fileList){
+  const files=[...fileList].filter(f=>f.type.startsWith("image/")||
+    /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(f.name));
+  if(!files.length){status("No image files found. Choose PNG / JPG / WebP images.");return;}
+  const failed=[];
+  for(let i=0;i<files.length;i++){
+    status(`Processing image ${i+1} of ${files.length}…`);
+    await new Promise(r=>setTimeout(r,30)); /* let the status paint on phones */
+    try{
+      const c=await loadImageCanvas(files[i]);
+      items.push({name:files[i].name,src:c,out:null,tags:[]});
+    }catch(err){ failed.push(files[i].name); }
+  }
+  try{ reprocessAll(); }
+  catch(err){ status("Processing failed — try fewer or smaller images."); return; }
+  if(failed.length)
+    status(`Could not read: ${failed.join(", ")}. HEIC photos are not supported — use PNG/JPG. `+
+      (items.length?`${items.length} image(s) fixed below.`:""));
 }
 
 function processOne(item){
