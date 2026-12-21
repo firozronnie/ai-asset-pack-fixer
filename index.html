@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PackFix — AI Asset Pack Fixer</title>
+<meta name="description" content="Fix a whole pack of AI-generated sprites/icons in your browser: remove fake checkerboard transparency, trim, resize to exact sizes, rename, sprite sheet + contact sheet, download as ZIP. No upload, no install.">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<style>
+:root{--bg:#0f1220;--card:#1a1f36;--line:#2c3357;--txt:#eef0ff;--mut:#9aa3c7;--acc:#7c5cff;--acc2:#00d4a6;--bad:#ff6b81}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt)}
+header{padding:28px 20px 8px;text-align:center}header img{width:72px;height:72px}
+h1{margin:8px 0 4px;font-size:34px}h1 span{color:var(--acc2)}
+.sub{color:var(--mut);max-width:680px;margin:0 auto;line-height:1.5}
+main{max-width:1080px;margin:0 auto;padding:20px}
+#drop{border:2px dashed var(--line);border-radius:18px;padding:44px 20px;text-align:center;background:var(--card);cursor:pointer;transition:.15s}
+#drop.over{border-color:var(--acc2);background:#1d2a3a}
+#drop b{font-size:20px}#drop p{color:var(--mut);margin:6px 0 0}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:16px 0}
+.bar label{color:var(--mut);font-size:14px}
+select,input[type=text]{background:var(--card);color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:9px 10px}
+button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:10px 16px;font-weight:600;cursor:pointer}
+button.ghost{background:var(--card);border:1px solid var(--line);color:var(--txt)}
+button:disabled{opacity:.45;cursor:not-allowed}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px}
+.card .name{font-size:13px;word-break:break-all;margin:8px 0 2px}
+.card .meta{font-size:12px;color:var(--mut)}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.pair figure{margin:0}.pair figcaption{font-size:11px;color:var(--mut);text-align:center;margin-top:4px}
+.thumb{width:100%;aspect-ratio:1;object-fit:contain;border-radius:10px;
+ background:repeating-conic-gradient(#3a4066 0 25%,#262c4a 0 50%) 0 0/18px 18px}
+.thumb.dark{background:#10131f}
+.tag{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;background:#24304d;color:var(--acc2);margin:2px 2px 0 0}
+.tag.warn{color:var(--bad)}
+#status{color:var(--mut);min-height:20px}
+footer{text-align:center;color:var(--mut);padding:26px;font-size:13px}
+a{color:var(--acc2)}
+</style>
+</head>
+<body>
+<header>
+<img src="logo.svg" alt="PackFix logo">
+<h1>Pack<span>Fix</span></h1>
+<p class="sub">AI gave you a pack of sprites with <b>fake checkerboard transparency</b>, random sizes and messy names?
+Drop the whole pack here. PackFix removes the fake background, trims, resizes to exact sizes, renames,
+and gives you a clean ZIP with a sprite sheet + contact sheet. <b>Everything runs in your browser — nothing is uploaded.</b></p>
+</header>
+<main>
+<div id="drop" tabindex="0" role="button" aria-label="Drop images here or click to choose">
+<b>Drop your AI images here</b>
+<p>or click to choose — PNG / JPG / WebP, as many as you like</p>
+</div>
+<input type="file" id="file" accept="image/*" multiple hidden>
+
+<div class="bar">
+<label>Output size
+<select id="size">
+<option value="0">Keep original (trimmed)</option>
+<option value="128">128 × 128</option>
+<option value="256" selected>256 × 256</option>
+<option value="512">512 × 512</option>
+<option value="1024">1024 × 1024</option>
+</select></label>
+<label>Fit
+<select id="fit"><option value="contain">Contain (pad)</option><option value="cover">Cover (crop)</option></select></label>
+<label>Name prefix <input type="text" id="prefix" placeholder="asset" size="10"></label>
+<label><input type="checkbox" id="sheet" checked> Sprite sheet</label>
+<label><input type="checkbox" id="contact" checked> Contact sheet</label>
+<button id="zip" disabled>Download ZIP</button>
+<button id="clear" class="ghost" disabled>Clear</button>
+</div>
+<p id="status"></p>
+<div id="grid"></div>
+</main>
+<footer>PackFix is free &amp; open source (MIT). Your images never leave your device.</footer>
+
+<script>
+"use strict";
+/* ==== CORE (pure, unit-tested) ==== */
+function slugify(name){
+  return name.replace(/\.[^.]+$/,"").toLowerCase()
+    .replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"") || "asset";
+}
+/* Is this pixel part of a fake checkerboard / flat background?
+   Checkerboards AI models draw are grey/white squares: low saturation, bright. */
+function isCheckerPixel(r,g,b){
+  const mx=Math.max(r,g,b), mn=Math.min(r,g,b);
+  return mx>150 && (mx-mn)<28;
+}
+function isNearColor(r,g,b,c,tol){
+  return Math.abs(r-c[0])<=tol && Math.abs(g-c[1])<=tol && Math.abs(b-c[2])<=tol;
+}
+/* Remove background: flood-fill from the borders through pixels that look like
+   checkerboard OR match the dominant corner colour. Interior holes fully
+   enclosed by the subject are kept unless they are big checker regions. */
+function removeBackground(data,w,h){
+  const out=new Uint8ClampedArray(data);
+  const corners=[[0,0],[w-1,0],[0,h-1],[w-1,h-1]].map(([x,y])=>{
+    const i=(y*w+x)*4; return [data[i],data[i+1],data[i+2]];
+  });
+  const bgLike=(x,y)=>{
+    const i=(y*w+x)*4, r=data[i],g=data[i+1],b=data[i+2];
+    if(data[i+3]<10) return true;
+    if(isCheckerPixel(r,g,b)) return true;
+    return corners.some(c=>isNearColor(r,g,b,c,26));
+  };
+  const seen=new Uint8Array(w*h), stack=[];
+  for(let x=0;x<w;x++){stack.push([x,0],[x,h-1]);}
+  for(let y=0;y<h;y++){stack.push([0,y],[w-1,y]);}
+  let removed=0;
+  while(stack.length){
+    const [x,y]=stack.pop();
+    if(x<0||y<0||x>=w||y>=h) continue;
+    const p=y*w+x; if(seen[p]) continue; seen[p]=1;
+    if(!bgLike(x,y)) continue;
+    out[p*4+3]=0; removed++;
+    stack.push([x+1,y],[x-1,y],[x,y+1],[x,y-1]);
+  }
+  /* enclosed checker holes (e.g. between arm and body): clear checker pixels
+     that are not reachable but form large regions — simple pass: any remaining
+     checker pixel whose 4 neighbours are mostly checker/transparent. */
+  for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){
+    const p=y*w+x,i=p*4;
+    if(out[i+3]===0) continue;
+    if(!isCheckerPixel(data[i],data[i+1],data[i+2])) continue;
+    let n=0;
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const j=((y+dy)*w+(x+dx))*4;
+      if(out[j+3]===0||isCheckerPixel(data[j],data[j+1],data[j+2])) n++;
+    }
+    if(n>=3){out[i+3]=0;removed++;}
+  }
+  /* de-fringe: semi-transparent edge pixels that are bright grey -> fade out */
+  for(let i=0;i<out.length;i+=4){
+    if(out[i+3]>0 && isCheckerPixel(out[i],out[i+1],out[i+2])){
+      const p=i/4,x=p%w,y=(p/w)|0; let nearClear=false;
+      for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+        const nx=x+dx,ny=y+dy;
+        if(nx<0||ny<0||nx>=w||ny>=h) continue;
+        if(out[(ny*w+nx)*4+3]===0) nearClear=true;
+      }
+      if(nearClear) out[i+3]=Math.min(out[i+3],40);
+    }
+  }
+  return {data:out, removed, ratio: removed/(w*h)};
+}
+function alphaBounds(data,w,h){
+  let minX=w,minY=h,maxX=-1,maxY=-1;
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    if(data[(y*w+x)*4+3]>8){
+      if(x<minX)minX=x; if(x>maxX)maxX=x;
+      if(y<minY)minY=y; if(y>maxY)maxY=y;
+    }
+  }
+  if(maxX<0) return null;
+  return {x:minX,y:minY,w:maxX-minX+1,h:maxY-minY+1};
+}
+/* ---- store-only ZIP writer (no dependencies) ---- */
+const CRC_TABLE=(()=>{const t=[];for(let n=0;n<256;n++){let c=n;
+  for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
+function crc32(bytes){let c=0xFFFFFFFF;
+  for(let i=0;i<bytes.length;i++)c=CRC_TABLE[(c^bytes[i])&0xFF]^(c>>>8);
+  return (c^0xFFFFFFFF)>>>0;}
+function makeZip(files){ /* files: [{name, bytes:Uint8Array}] */
+  const enc=new TextEncoder(); let offset=0; const chunks=[],central=[];
+  for(const f of files){
+    const name=enc.encode(f.name), crc=crc32(f.bytes), size=f.bytes.length;
+    const local=new DataView(new ArrayBuffer(30));
+    local.setUint32(0,0x04034b50,true); local.setUint16(4,20,true);
+    local.setUint16(6,0x0800,true); /* UTF-8 names */
+    local.setUint32(14,crc,true);
+    local.setUint32(18,size,true); local.setUint32(22,size,true);
+    local.setUint16(26,name.length,true);
+    chunks.push(new Uint8Array(local.buffer),name,f.bytes);
+    const cen=new DataView(new ArrayBuffer(46));
+    cen.setUint32(0,0x02014b50,true); cen.setUint16(4,20,true); cen.setUint16(6,20,true);
+    cen.setUint16(8,0x0800,true); cen.setUint32(16,crc,true);
+    cen.setUint32(20,size,true); cen.setUint32(24,size,true);
+    cen.setUint16(28,name.length,true); cen.setUint32(42,offset,true);
+    central.push(new Uint8Array(cen.buffer),name);
+    offset+=30+name.length+size;
+  }
+  const cenSize=central.reduce((a,c)=>a+c.length,0);
+  const end=new DataView(new ArrayBuffer(22));
+  end.setUint32(0,0x06054b50,true);
+  end.setUint16(8,files.length,true); end.setUint16(10,files.length,true);
+  end.setUint32(12,cenSize,true); end.setUint32(16,offset,true);
+  return new Blob([...chunks,...central,new Uint8Array(end.buffer)],{type:"application/zip"});
+}
+/* ==== /CORE ==== */
+
+const $=id=>document.getElementById(id);
+const items=[]; /* {name, srcCanvas, outCanvas, tags[]} */
+const drop=$("drop"), fileInput=$("file");
+drop.addEventListener("click",()=>fileInput.click());
+drop.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" ")fileInput.click();});
+["dragover","dragenter"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add("over");}));
+["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove("over");}));
+drop.addEventListener("drop",e=>addFiles(e.dataTransfer.files));
+fileInput.addEventListener("change",()=>addFiles(fileInput.files));
+$("size").addEventListener("change",reprocessAll);
+$("fit").addEventListener("change",reprocessAll);
+$("prefix").addEventListener("input",render);
+$("clear").addEventListener("click",()=>{items.length=0;render();});
+$("zip").addEventListener("click",downloadZip);
+
+function status(msg){$("status").textContent=msg;}
+
+async function addFiles(fileList){
+  const files=[...fileList].filter(f=>f.type.startsWith("image/"));
+  if(!files.length){status("No image files found in that drop.");return;}
+  status(`Processing ${files.length} image(s)…`);
+  for(const f of files){
+    try{
+      const bmp=await createImageBitmap(f);
+      const c=document.createElement("canvas");c.width=bmp.width;c.height=bmp.height;
+      c.getContext("2d").drawImage(bmp,0,0);
+      items.push({name:f.name,src:c,out:null,tags:[]});
+    }catch(err){ status(`Could not read ${f.name}`); }
+  }
+  reprocessAll();
+}
+
+function processOne(item){
+  const w=item.src.width,h=item.src.height;
+  const sctx=item.src.getContext("2d");
+  const img=sctx.getImageData(0,0,w,h);
+  const {data,ratio}=removeBackground(img.data,w,h);
+  const clean=document.createElement("canvas");clean.width=w;clean.height=h;
+  clean.getContext("2d").putImageData(new ImageData(data,w,h),0,0);
+  const bounds=alphaBounds(data,w,h) || {x:0,y:0,w,h};
+  const trimmed=document.createElement("canvas");
+  trimmed.width=bounds.w;trimmed.height=bounds.h;
+  trimmed.getContext("2d").drawImage(clean,bounds.x,bounds.y,bounds.w,bounds.h,0,0,bounds.w,bounds.h);
+  item.tags=[];
+  item.tags.push(ratio>0.02?`background removed (${Math.round(ratio*100)}%)`:"already transparent");
+  if(bounds.w!==w||bounds.h!==h) item.tags.push(`trimmed ${w}×${h} → ${bounds.w}×${bounds.h}`);
+  const size=parseInt($("size").value,10);
+  if(!size){ item.out=trimmed; return; }
+  const out=document.createElement("canvas");out.width=size;out.height=size;
+  const ctx=out.getContext("2d");ctx.imageSmoothingQuality="high";
+  const scale=$("fit").value==="cover"
+    ? Math.max(size/bounds.w,size/bounds.h)
+    : Math.min(size/bounds.w,size/bounds.h);
+  const dw=bounds.w*scale,dh=bounds.h*scale;
+  ctx.drawImage(trimmed,(size-dw)/2,(size-dh)/2,dw,dh);
+  item.out=out;
+  item.tags.push(`${size}×${size}`);
+}
+function reprocessAll(){ items.forEach(processOne); render(); }
+
+function outName(item,i){
+  const prefix=slugify($("prefix").value||"asset");
+  const base=slugify(item.name);
+  const used=new Set(items.slice(0,i).map((it,j)=>outNameRaw(it,j,prefix)));
+  let name=base==="asset"?`${prefix}-${i+1}`:base;
+  if(used.has(name)) name=`${name}-${i+1}`;
+  return name+".png";
+}
+function outNameRaw(item,i,prefix){
+  const base=slugify(item.name);
+  return (base==="asset"?`${prefix}-${i+1}`:base)+".png";
+}
+
+function render(){
+  const grid=$("grid");grid.innerHTML="";
+  items.forEach((item,i)=>{
+    const card=document.createElement("div");card.className="card";
+    const pair=document.createElement("div");pair.className="pair";
+    for(const [label,canvas,cls] of [["before",item.src,""],["after",item.out,"dark"]]){
+      const fig=document.createElement("figure");
+      const img=document.createElement("img");
+      img.className="thumb "+cls;img.alt=label;
+      img.src=canvas.toDataURL("image/png");
+      const cap=document.createElement("figcaption");cap.textContent=label;
+      fig.append(img,cap);pair.append(fig);
+    }
+    const name=document.createElement("div");name.className="name";name.textContent=outName(item,i);
+    const meta=document.createElement("div");meta.className="meta";
+    meta.innerHTML=item.tags.map(t=>`<span class="tag">${t}</span>`).join("");
+    card.append(pair,name,meta);grid.append(card);
+  });
+  $("zip").disabled=!items.length;
+  $("clear").disabled=!items.length;
+  if(items.length) status(`${items.length} image(s) fixed. Check the before/after, then download the ZIP.`);
+  else status("");
+}
+
+function canvasBytes(canvas){
+  return new Promise(res=>canvas.toBlob(async b=>res(new Uint8Array(await b.arrayBuffer())),"image/png"));
+}
+function spriteSheet(){
+  const cell=Math.max(...items.map(i=>Math.max(i.out.width,i.out.height)));
+  const cols=Math.ceil(Math.sqrt(items.length));
+  const rows=Math.ceil(items.length/cols);
+  const c=document.createElement("canvas");c.width=cols*cell;c.height=rows*cell;
+  const ctx=c.getContext("2d");
+  const map={cell,cols,rows,frames:{}};
+  items.forEach((item,i)=>{
+    const x=(i%cols)*cell,y=((i/cols)|0)*cell;
+    ctx.drawImage(item.out,x+(cell-item.out.width)/2,y+(cell-item.out.height)/2);
+    map.frames[outName(item,i)]={x,y,w:cell,h:cell};
+  });
+  return {canvas:c,map};
+}
+function contactSheet(){
+  const cell=256,labelH=28;
+  const cols=Math.min(4,Math.ceil(Math.sqrt(items.length)));
+  const rows=Math.ceil(items.length/cols);
+  const c=document.createElement("canvas");
+  c.width=cols*cell;c.height=rows*(cell+labelH);
+  const ctx=c.getContext("2d");
+  ctx.fillStyle="#161a2e";ctx.fillRect(0,0,c.width,c.height);
+  ctx.font="16px system-ui";ctx.textAlign="center";
+  items.forEach((item,i)=>{
+    const x=(i%cols)*cell,y=((i/cols)|0)*(cell+labelH);
+    const s=Math.min(cell/item.out.width,cell/item.out.height);
+    ctx.drawImage(item.out,x+(cell-item.out.width*s)/2,y+(cell-item.out.height*s)/2,
+      item.out.width*s,item.out.height*s);
+    ctx.fillStyle="#eef0ff";ctx.fillText(outName(item,i),x+cell/2,y+cell+19,cell-8);
+  });
+  return c;
+}
+async function downloadZip(){
+  status("Building ZIP…");
+  const files=[];
+  for(let i=0;i<items.length;i++)
+    files.push({name:outName(items[i],i),bytes:await canvasBytes(items[i].out)});
+  if($("sheet").checked && items.length>1){
+    const {canvas,map}=spriteSheet();
+    files.push({name:"sprite-sheet.png",bytes:await canvasBytes(canvas)});
+    files.push({name:"sprite-sheet.json",
+      bytes:new TextEncoder().encode(JSON.stringify(map,null,2))});
+  }
+  if($("contact").checked && items.length>1)
+    files.push({name:"contact-sheet.png",bytes:await canvasBytes(contactSheet())});
+  files.push({name:"LICENSE-NOTES.txt",bytes:new TextEncoder().encode(
+`Asset pack fixed with PackFix (https://github.com/firozronnie/ai-asset-pack-fixer)
+Date: ${new Date().toISOString().slice(0,10)}
+Files: ${files.map(f=>f.name).join(", ")}
+Note: PackFix only cleans your images. The rights to the original artwork
+stay with whoever created it — check your AI tool's terms before selling.
+`)});
+  const blob=makeZip(files);
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);a.download="packfix-assets.zip";a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),4000);
+  status(`ZIP downloaded (${(blob.size/1024).toFixed(0)} KB, ${files.length} files).`);
+}
+</script>
+</body>
+</html>
