@@ -37,7 +37,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .thumb.dark{background:#10131f}
 .tag{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;background:#24304d;color:var(--acc2);margin:2px 2px 0 0}
 .tag.warn{color:var(--bad)}
-#status{color:var(--mut);min-height:20px}
+#status{color:var(--txt);min-height:20px;font-weight:600;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:none}
+#status.show{display:block}
 footer{text-align:center;color:var(--mut);padding:26px;font-size:13px}
 a{color:var(--acc2)}
 </style>
@@ -76,10 +77,10 @@ and gives you a clean ZIP with a sprite sheet + contact sheet. <b>Everything run
 <button id="zip" disabled>Download ZIP</button>
 <button id="clear" class="ghost" disabled>Clear</button>
 </div>
-<p id="status"></p>
+<p id="status" role="status" aria-live="polite"></p>
 <div id="grid"></div>
 </main>
-<footer>PackFix is free &amp; open source (MIT). Your images never leave your device.</footer>
+<footer>PackFix v3 is free &amp; open source (MIT). Your images never leave your device.</footer>
 
 <script>
 "use strict";
@@ -215,7 +216,8 @@ $("prefix").addEventListener("input",render);
 $("clear").addEventListener("click",()=>{items.length=0;render();});
 $("zip").addEventListener("click",downloadZip);
 
-function status(msg){$("status").textContent=msg;}
+function status(msg){const el=$("status");el.textContent=msg;el.classList.toggle("show",!!msg);}
+window.addEventListener("error",e=>{status("Something went wrong: "+(e.message||"unknown error")+" — try a PNG/JPG image.");});
 
 const MAX_DIM=1024; /* phone-safe: big gallery photos are shrunk before processing */
 async function loadImageCanvas(file){
@@ -244,27 +246,37 @@ async function addFiles(fileList){
   const files=[...fileList].filter(f=>f.type.startsWith("image/")||
     /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(f.name));
   if(!files.length){status("No image files found. Choose PNG / JPG / WebP images.");return;}
-  const failed=[];
+  const failed=[]; let added=0;
   for(let i=0;i<files.length;i++){
-    status(`Processing image ${i+1} of ${files.length}…`);
-    await new Promise(r=>setTimeout(r,30)); /* let the status paint on phones */
+    status(`Processing image ${i+1} of ${files.length}: ${files[i].name} …`);
+    await new Promise(r=>setTimeout(r,50)); /* let the status paint on phones */
     try{
       const c=await loadImageCanvas(files[i]);
-      items.push({name:files[i].name,src:c,out:null,tags:[]});
+      const item={name:files[i].name,src:c,out:null,tags:[]};
+      processOne(item);           /* process NOW, one by one */
+      items.push(item); added++;
+      render();                    /* show the card immediately */
     }catch(err){ failed.push(files[i].name); }
   }
-  try{ reprocessAll(); }
-  catch(err){ status("Processing failed — try fewer or smaller images."); return; }
-  if(failed.length)
-    status(`Could not read: ${failed.join(", ")}. HEIC photos are not supported — use PNG/JPG. `+
-      (items.length?`${items.length} image(s) fixed below.`:""));
+  if(added){
+    status(`${items.length} image(s) fixed below. Check the before/after, then tap Download ZIP.`+
+      (failed.length?` Could not read: ${failed.join(", ")} (HEIC is not supported — use PNG/JPG).`:""));
+    /* result cards sit below the fold on phones — scroll to them */
+    $("status").scrollIntoView({behavior:"smooth",block:"start"});
+  }else{
+    status(`Could not read: ${failed.join(", ")}. HEIC photos are not supported — use PNG/JPG.`);
+  }
 }
 
 function processOne(item){
   const w=item.src.width,h=item.src.height;
   const sctx=item.src.getContext("2d");
   const img=sctx.getImageData(0,0,w,h);
-  const {data,ratio}=removeBackground(img.data,w,h);
+  let {data,ratio}=removeBackground(img.data,w,h);
+  let keptOriginal=false;
+  if(ratio>0.97){ /* photo, not a sprite: background removal ate the subject */
+    data=new Uint8ClampedArray(img.data); ratio=0; keptOriginal=true;
+  }
   const clean=document.createElement("canvas");clean.width=w;clean.height=h;
   clean.getContext("2d").putImageData(new ImageData(data,w,h),0,0);
   const bounds=alphaBounds(data,w,h) || {x:0,y:0,w,h};
@@ -272,7 +284,8 @@ function processOne(item){
   trimmed.width=bounds.w;trimmed.height=bounds.h;
   trimmed.getContext("2d").drawImage(clean,bounds.x,bounds.y,bounds.w,bounds.h,0,0,bounds.w,bounds.h);
   item.tags=[];
-  item.tags.push(ratio>0.02?`background removed (${Math.round(ratio*100)}%)`:"already transparent");
+  item.tags.push(keptOriginal?"kept as-is (not a sprite background)"
+    :ratio>0.02?`background removed (${Math.round(ratio*100)}%)`:"already transparent");
   if(bounds.w!==w||bounds.h!==h) item.tags.push(`trimmed ${w}×${h} → ${bounds.w}×${bounds.h}`);
   const size=parseInt($("size").value,10);
   if(!size){ item.out=trimmed; return; }
@@ -286,7 +299,11 @@ function processOne(item){
   item.out=out;
   item.tags.push(`${size}×${size}`);
 }
-function reprocessAll(){ items.forEach(processOne); render(); }
+function reprocessAll(){
+  try{ items.forEach(processOne); render();
+    if(items.length) status(`${items.length} image(s) fixed below. Check the before/after, then tap Download ZIP.`);
+  }catch(err){ status("Processing failed — try fewer or smaller images."); }
+}
 
 function outName(item,i){
   const prefix=slugify($("prefix").value||"asset");
@@ -321,8 +338,7 @@ function render(){
   });
   $("zip").disabled=!items.length;
   $("clear").disabled=!items.length;
-  if(items.length) status(`${items.length} image(s) fixed. Check the before/after, then download the ZIP.`);
-  else status("");
+  if(!items.length) status("");
 }
 
 function canvasBytes(canvas){
