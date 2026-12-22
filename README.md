@@ -4,6 +4,7 @@
 
 **Drop a whole pack of AI-generated sprites/icons. Get back a clean, game-ready ZIP.**
 Runs 100% in your browser — no install, no upload, no account. Works on phone too.
+PNG, JPG, WebP and **HEIC/HEIF phone photos** are all accepted.
 
 ![Before / after](docs/demo.svg)
 
@@ -43,9 +44,21 @@ Then one click downloads a ZIP with:
 - **Online:** open `index.html` from this repo with any static host
   (GitHub Pages: *Settings → Pages → Deploy from branch `main` / root*), or
 - **Offline:** download this repo and open `index.html` in any browser. That's it —
-  one HTML file, zero dependencies, no build step.
+  one HTML file, no build step. (Only HEIC decoding pulls its decoder from a
+  CDN on first use — see below.)
 
 Your images never leave your device. There is no server.
+
+## HEIC / HEIF photos
+
+Chrome on Android cannot decode HEIC by itself, so PackFix handles it:
+it first tries the browser's own decoder (Safari decodes HEIC natively, and
+some phones save JPEG data under a `.heic` name), and only if that fails does
+it lazy-load the [heic-to](https://github.com/hoppergee/heic-to) decoder
+(libheif compiled to WebAssembly, ~650 KB compressed) from a CDN and convert
+the photo to JPEG **on your device**. The photo is never uploaded. The one
+catch: the first HEIC pick needs an internet connection to fetch the decoder;
+after that the browser caches it. Everything else works fully offline.
 
 ## How the background removal works
 

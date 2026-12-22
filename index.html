@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PackFix — AI Asset Pack Fixer</title>
-<meta name="description" content="Fix a whole pack of AI-generated sprites/icons in your browser: remove fake checkerboard transparency, trim, resize to exact sizes, rename, sprite sheet + contact sheet, download as ZIP. No upload, no install.">
+<meta name="description" content="Fix a whole pack of AI-generated sprites/icons in your browser: remove fake checkerboard transparency, trim, resize to exact sizes, rename, sprite sheet + contact sheet, download as ZIP. PNG, JPG, WebP and HEIC/HEIF phone photos. No upload, no install.">
 <link rel="icon" href="logo.svg" type="image/svg+xml">
 <style>
 :root{--bg:#0f1220;--card:#1a1f36;--line:#2c3357;--txt:#eef0ff;--mut:#9aa3c7;--acc:#7c5cff;--acc2:#00d4a6;--bad:#ff6b81}
@@ -54,10 +54,10 @@ and gives you a clean ZIP with a sprite sheet + contact sheet. <b>Everything run
 <main>
 <label id="drop" for="file">
 <b>Tap here to choose your AI images</b>
-<p>PNG / JPG / WebP — as many as you like. On a computer you can also drop files here.</p>
+<p>PNG / JPG / WebP / HEIC — as many as you like, phone photos included. On a computer you can also drop files here.</p>
 <span class="pick">Choose images</span>
 </label>
-<input type="file" id="file" class="sr" accept="image/*" multiple>
+<input type="file" id="file" class="sr" accept="image/*,.heic,.heif" multiple>
 <p class="hint">If tapping does nothing inside an app's built-in browser, open this page in Chrome.</p>
 
 <div class="bar">
@@ -80,7 +80,7 @@ and gives you a clean ZIP with a sprite sheet + contact sheet. <b>Everything run
 <p id="status" role="status" aria-live="polite"></p>
 <div id="grid"></div>
 </main>
-<footer>PackFix v3 is free &amp; open source (MIT). Your images never leave your device.</footer>
+<footer>PackFix v4 is free &amp; open source (MIT). Your images never leave your device. HEIC photos are decoded on your device too (the decoder library loads from a CDN the first time you pick one).</footer>
 
 <script>
 "use strict";
@@ -88,6 +88,22 @@ and gives you a clean ZIP with a sprite sheet + contact sheet. <b>Everything run
 function slugify(name){
   return name.replace(/\.[^.]+$/,"").toLowerCase()
     .replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"") || "asset";
+}
+/* HEIC/HEIF phone photos: by file name or MIME type. Note some phones save
+   JPEG data under a .heic name, so the app always tries the browser's own
+   decoder first and only falls back to the HEIC decoder when that fails. */
+function isHeicFile(name,type){
+  return /\.(heic|heif)$/i.test(name||"") || /^image\/hei[cf]/i.test(type||"");
+}
+/* Sniff the ISO-BMFF header: bytes 4-7 are "ftyp", bytes 8-11 the major brand.
+   True HEIF brands only — AVIF ("avif") is left to the browser. */
+function heifBrand(bytes){
+  if(!bytes || bytes.length<12) return false;
+  const box=String.fromCharCode(bytes[4],bytes[5],bytes[6],bytes[7]);
+  if(box!=="ftyp") return false;
+  const brand=String.fromCharCode(bytes[8],bytes[9],bytes[10],bytes[11]);
+  return ["heic","heix","hevc","hevx","heim","heis","hevm","hevs",
+          "mif1","mif2","msf1","miaf"].indexOf(brand)>=0;
 }
 /* Is this pixel part of a fake checkerboard / flat background?
    Checkerboards AI models draw are grey/white squares: low saturation, bright. */
@@ -217,18 +233,18 @@ $("clear").addEventListener("click",()=>{items.length=0;render();});
 $("zip").addEventListener("click",downloadZip);
 
 function status(msg){const el=$("status");el.textContent=msg;el.classList.toggle("show",!!msg);}
-window.addEventListener("error",e=>{status("Something went wrong: "+(e.message||"unknown error")+" — try a PNG/JPG image.");});
+window.addEventListener("error",e=>{status("Something went wrong: "+(e.message||"unknown error")+" — try another image.");});
 
 const MAX_DIM=1024; /* phone-safe: big gallery photos are shrunk before processing */
-async function loadImageCanvas(file){
+async function decodeBlobToCanvas(blob){
   let bmp=null;
   if(window.createImageBitmap){
-    try{ bmp=await createImageBitmap(file,{imageOrientation:"from-image"}); }
-    catch(e){ try{ bmp=await createImageBitmap(file); }catch(e2){} }
+    try{ bmp=await createImageBitmap(blob,{imageOrientation:"from-image"}); }
+    catch(e){ try{ bmp=await createImageBitmap(blob); }catch(e2){} }
   }
   if(!bmp){ /* fallback for browsers without createImageBitmap */
     bmp=await new Promise((res,rej)=>{
-      const url=URL.createObjectURL(file), img=new Image();
+      const url=URL.createObjectURL(blob), img=new Image();
       img.onload=()=>{URL.revokeObjectURL(url);res(img);};
       img.onerror=()=>{URL.revokeObjectURL(url);rej(new Error("decode"));};
       img.src=url;
@@ -242,29 +258,106 @@ async function loadImageCanvas(file){
   if(bmp.close)bmp.close();
   return c;
 }
+
+/* ---- HEIC/HEIF support ----
+   Chrome/Android cannot decode HEIC natively, Safari can. So: try the
+   browser first; if that fails and the file really is HEIF (header sniff,
+   not just the name), lazy-load the heic-to decoder (libheif compiled to
+   WebAssembly, ~650 KB compressed) from a CDN and decode on-device.
+   The photo itself is never uploaded anywhere. */
+const HEIC_DECODER_URLS=[
+  "https://cdn.jsdelivr.net/npm/heic-to@1.6.7/dist/iife/heic-to.js",
+  "https://unpkg.com/heic-to@1.6.7/dist/iife/heic-to.js"
+];
+let heicDecoderPromise=null;
+function loadScriptOnce(src){
+  return new Promise((res,rej)=>{
+    const s=document.createElement("script");
+    s.src=src; s.async=true;
+    s.onload=()=>res();
+    s.onerror=()=>{s.remove();rej(new Error("script load failed: "+src));};
+    document.head.append(s);
+  });
+}
+function ensureHeicDecoder(){
+  if(window.HeicTo) return Promise.resolve();
+  if(!heicDecoderPromise){
+    heicDecoderPromise=(async()=>{
+      let lastErr=null;
+      for(const url of HEIC_DECODER_URLS){
+        try{
+          await loadScriptOnce(url);
+          if(window.HeicTo) return;
+          lastErr=new Error("decoder loaded but HeicTo missing");
+        }catch(e){ lastErr=e; }
+      }
+      throw lastErr||new Error("decoder load failed");
+    })();
+    /* allow a retry on the next pick if loading failed (e.g. offline) */
+    heicDecoderPromise.catch(()=>{heicDecoderPromise=null;});
+  }
+  return heicDecoderPromise;
+}
+async function looksLikeHeif(file){
+  try{
+    const head=new Uint8Array(await file.slice(0,16).arrayBuffer());
+    if(heifBrand(head)) return true;
+  }catch(e){}
+  return isHeicFile(file.name,file.type);
+}
+async function loadImageCanvas(file,onStatus){
+  try{
+    return {canvas:await decodeBlobToCanvas(file), heic:false};
+  }catch(nativeErr){
+    if(!(await looksLikeHeif(file))) throw nativeErr;
+    if(onStatus) onStatus("HEIC photo — loading the on-device decoder (first time only)…");
+    try{ await ensureHeicDecoder(); }
+    catch(e){ const err=new Error("heic-decoder-load"); err.code="heic-decoder-load"; throw err; }
+    if(onStatus) onStatus("HEIC photo — converting on your device…");
+    await new Promise(r=>setTimeout(r,30)); /* let the status paint */
+    let converted;
+    try{
+      converted=await window.HeicTo({blob:file,type:"image/jpeg",quality:0.92});
+    }catch(e){ const err=new Error("heic-decode"); err.code="heic-decode"; throw err; }
+    if(Array.isArray(converted)) converted=converted[0];
+    if(!converted) { const err=new Error("heic-decode"); err.code="heic-decode"; throw err; }
+    return {canvas:await decodeBlobToCanvas(converted), heic:true};
+  }
+}
 async function addFiles(fileList){
   const files=[...fileList].filter(f=>f.type.startsWith("image/")||
-    /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(f.name));
-  if(!files.length){status("No image files found. Choose PNG / JPG / WebP images.");return;}
+    /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif)$/i.test(f.name));
+  if(!files.length){status("No image files found. Choose PNG / JPG / WebP / HEIC images.");return;}
   const failed=[]; let added=0;
   for(let i=0;i<files.length;i++){
-    status(`Processing image ${i+1} of ${files.length}: ${files[i].name} …`);
+    const label=`image ${i+1} of ${files.length}: ${files[i].name}`;
+    status(`Processing ${label} …`);
     await new Promise(r=>setTimeout(r,50)); /* let the status paint on phones */
     try{
-      const c=await loadImageCanvas(files[i]);
-      const item={name:files[i].name,src:c,out:null,tags:[]};
+      const {canvas,heic}=await loadImageCanvas(files[i],
+        msg=>status(`Processing ${label} — ${msg}`));
+      const item={name:files[i].name,src:canvas,out:null,tags:[],heic};
       processOne(item);           /* process NOW, one by one */
       items.push(item); added++;
       render();                    /* show the card immediately */
-    }catch(err){ failed.push(files[i].name); }
+    }catch(err){
+      failed.push({name:files[i].name,code:err&&err.code});
+    }
   }
+  const failNote=failed.length
+    ? ` Could not read: ${failed.map(f=>f.name).join(", ")}.`+
+      (failed.some(f=>f.code==="heic-decoder-load")
+        ? " The HEIC decoder could not be downloaded — check your internet connection and pick the photo again."
+        : failed.some(f=>f.code==="heic-decode")
+          ? " That HEIC photo could not be decoded on this device."
+          : "")
+    : "";
   if(added){
-    status(`${items.length} image(s) fixed below. Check the before/after, then tap Download ZIP.`+
-      (failed.length?` Could not read: ${failed.join(", ")} (HEIC is not supported — use PNG/JPG).`:""));
+    status(`${items.length} image(s) fixed below. Check the before/after, then tap Download ZIP.`+failNote);
     /* result cards sit below the fold on phones — scroll to them */
     $("status").scrollIntoView({behavior:"smooth",block:"start"});
   }else{
-    status(`Could not read: ${failed.join(", ")}. HEIC photos are not supported — use PNG/JPG.`);
+    status("No image could be read."+failNote);
   }
 }
 
@@ -284,6 +377,7 @@ function processOne(item){
   trimmed.width=bounds.w;trimmed.height=bounds.h;
   trimmed.getContext("2d").drawImage(clean,bounds.x,bounds.y,bounds.w,bounds.h,0,0,bounds.w,bounds.h);
   item.tags=[];
+  if(item.heic) item.tags.push("HEIC converted on-device");
   item.tags.push(keptOriginal?"kept as-is (not a sprite background)"
     :ratio>0.02?`background removed (${Math.round(ratio*100)}%)`:"already transparent");
   if(bounds.w!==w||bounds.h!==h) item.tags.push(`trimmed ${w}×${h} → ${bounds.w}×${bounds.h}`);
@@ -402,6 +496,10 @@ stay with whoever created it — check your AI tool's terms before selling.
   setTimeout(()=>URL.revokeObjectURL(a.href),4000);
   status(`ZIP downloaded (${(blob.size/1024).toFixed(0)} KB, ${files.length} files).`);
 }
+
+/* Small public API (also used by the automated browser test). */
+window.PackFix={version:"4",addFiles,loadImageCanvas,isHeicFile,heifBrand,
+  itemCount:()=>items.length};
 </script>
 </body>
 </html>
