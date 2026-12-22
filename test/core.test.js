@@ -4,8 +4,8 @@ const fs = require("fs"), path = require("path"), assert = require("assert");
 const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
 const core = html.split("/* ==== CORE (pure, unit-tested) ==== */")[1]
                  .split("/* ==== /CORE ==== */")[0];
-const { slugify, isHeicFile, heifBrand, isCheckerPixel, removeBackground, alphaBounds, crc32, makeZip } =
-  new Function(core + ";return {slugify,isHeicFile,heifBrand,isCheckerPixel,removeBackground,alphaBounds,crc32,makeZip};")();
+const { slugify, isHeicFile, heifBrand, isCheckerPixel, analyzeBorder, isSpriteBackground, removeBackground, alphaBounds, crc32, makeZip } =
+  new Function(core + ";return {slugify,isHeicFile,heifBrand,isCheckerPixel,analyzeBorder,isSpriteBackground,removeBackground,alphaBounds,crc32,makeZip};")();
 
 let passed = 0;
 const ok = (name, fn) => { fn(); passed++; console.log("ok -", name); };
@@ -84,6 +84,62 @@ ok("removeBackground keeps already-transparent image", () => {
   const i = (10 * w + 10) * 4; d[i] = 255; d[i + 3] = 255;
   const { data } = removeBackground(d, w, h);
   assert.strictEqual(data[i + 3], 255);
+});
+
+/* Regression (2026-12-22): a real HEIC photo had 62% removed — bright skin
+   and white clothes matched "checkerboard". A photo-like border (many
+   colours) must keep the original completely untouched. */
+ok("removeBackground keeps a real photo untouched", () => {
+  const w = 120, h = 120, d = new Uint8ClampedArray(w * h * 4);
+  let seed = 42; const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4;
+    // busy photo background: roof/wall/sky bands with noise, many colours
+    d[i]     = 40 + (y * 2) % 160 + rnd() * 50;
+    d[i + 1] = 30 + (x * 3) % 140 + rnd() * 50;
+    d[i + 2] = 60 + ((x + y) * 2) % 150 + rnd() * 50;
+    d[i + 3] = 255;
+    // bright low-saturation "skin / white clothes" subject in the middle
+    if (x > 35 && x < 85 && y > 30 && y < 110) {
+      d[i] = 238; d[i + 1] = 230; d[i + 2] = 222;
+    }
+    if (Math.hypot(x - 60, y - 45) < 14) { d[i] = 232; d[i + 1] = 205; d[i + 2] = 190; }
+  }
+  const border = analyzeBorder(d, w, h);
+  assert.ok(!isSpriteBackground(border), "photo border is not a sprite bg " + JSON.stringify(border));
+  const { data, ratio, keptOriginal } = removeBackground(d, w, h);
+  assert.ok(keptOriginal, "kept original");
+  assert.strictEqual(ratio, 0);
+  for (let i = 3; i < data.length; i += 4)
+    assert.strictEqual(data[i], 255, "every pixel still opaque");
+});
+
+ok("removeBackground still clears a flat colour background", () => {
+  const w = 100, h = 100, d = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4;
+    d[i] = 30; d[i + 1] = 200; d[i + 2] = 60; d[i + 3] = 255; // flat green
+    if (Math.hypot(x - 50, y - 50) < 25) { d[i] = 200; d[i + 1] = 40; d[i + 2] = 40; }
+  }
+  const { data, ratio, keptOriginal } = removeBackground(d, w, h);
+  assert.ok(!keptOriginal);
+  assert.strictEqual(data[3], 0, "flat bg cleared");
+  assert.strictEqual(data[(50 * w + 50) * 4 + 3], 255, "subject kept");
+  assert.ok(ratio > 0.6, "ratio " + ratio);
+});
+
+ok("solid white clothing inside a checker sprite is kept", () => {
+  const w = 100, h = 100, d = synthetic(w, h);
+  // repaint subject interior solid white (white shirt), outline stays
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (Math.hypot(x - 50, y - 50) < 24) {
+      const i = (y * w + x) * 4;
+      d[i] = d[i + 1] = d[i + 2] = 248; d[i + 3] = 255;
+    }
+  }
+  const { data } = removeBackground(d, w, h);
+  assert.strictEqual(data[3], 0, "checker bg cleared");
+  assert.strictEqual(data[(50 * w + 50) * 4 + 3], 255, "white shirt kept");
 });
 
 ok("alphaBounds trims margins", () => {

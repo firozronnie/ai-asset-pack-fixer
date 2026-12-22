@@ -62,11 +62,15 @@ after that the browser caches it. Everything else works fully offline.
 
 ## How the background removal works
 
-No AI model, no network: border flood-fill through pixels that look like a drawn
-checkerboard (bright, low saturation) or match a corner colour, then a pass for
-enclosed checker regions, then fringe fading. It assumes the subject has a darker
-or more saturated outline than the background — true for most sprites/icons.
-It is **not** a general photo background remover; for photos use a segmentation tool.
+No AI model, no network. First a **photo safeguard** inspects the image border:
+a fake checkerboard / flat sprite background dominates the border with one or
+two colours, while a real photo's border is many colours. Only a proven sprite
+background is removed (border flood-fill through checkerboard pixels or the
+dominant border colours, a pass for enclosed checker regions that requires
+both checker square levels so solid white clothing survives, then fringe
+fading), and a final check reverts everything if what was removed looks like a
+photo subject. **Real photos are kept as-is, background untouched** — PackFix
+is not a general photo background remover; for that use a segmentation tool.
 
 ## Development
 

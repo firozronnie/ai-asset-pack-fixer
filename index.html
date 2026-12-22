@@ -80,7 +80,7 @@ and gives you a clean ZIP with a sprite sheet + contact sheet. <b>Everything run
 <p id="status" role="status" aria-live="polite"></p>
 <div id="grid"></div>
 </main>
-<footer>PackFix v4 is free &amp; open source (MIT). Your images never leave your device. HEIC photos are decoded on your device too (the decoder library loads from a CDN the first time you pick one).</footer>
+<footer>PackFix v5 is free &amp; open source (MIT). Your images never leave your device. HEIC photos are decoded on your device too (the decoder library loads from a CDN the first time you pick one). Real photos are kept as-is — only fake checkerboard / flat sprite backgrounds are removed.</footer>
 
 <script>
 "use strict";
@@ -114,19 +114,70 @@ function isCheckerPixel(r,g,b){
 function isNearColor(r,g,b,c,tol){
   return Math.abs(r-c[0])<=tol && Math.abs(g-c[1])<=tol && Math.abs(b-c[2])<=tol;
 }
-/* Remove background: flood-fill from the borders through pixels that look like
-   checkerboard OR match the dominant corner colour. Interior holes fully
-   enclosed by the subject are kept unless they are big checker regions. */
+/* ---- Photo safeguard ----
+   A real photo must NEVER have its subject eaten. Bright skin, white
+   clothes and pale walls all look like "checkerboard" pixels, so colour
+   alone cannot decide. Instead, look at the image BORDER: a fake
+   checkerboard / flat sprite background dominates the border with one or
+   two colours, while a real photo's border is many colours (roof, wall,
+   people, sky...). Only when the border proves a sprite background do we
+   remove anything; otherwise the original is kept untouched. */
+function analyzeBorder(data,w,h){
+  const t=Math.max(1,Math.min(3,Math.round(Math.min(w,h)*0.01)));
+  const counts=new Map();
+  let opaque=0,transparent=0,checker=0,saturated=0;
+  const visit=(x,y)=>{
+    const i=(y*w+x)*4,r=data[i],g=data[i+1],b=data[i+2];
+    if(data[i+3]<10){transparent++;return;}
+    opaque++;
+    if(isCheckerPixel(r,g,b)) checker++;
+    if(Math.max(r,g,b)-Math.min(r,g,b)>60) saturated++;
+    const key=((r>>4)<<8)|((g>>4)<<4)|(b>>4);
+    let c=counts.get(key);
+    if(!c){c={n:0,r:0,g:0,b:0};counts.set(key,c);}
+    c.n++;c.r+=r;c.g+=g;c.b+=b;
+  };
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++)
+    if(x<t||y<t||x>=w-t||y>=h-t) visit(x,y);
+  const top=[...counts.values()].sort((a,b)=>b.n-a.n)
+    .map(c=>({n:c.n,color:[c.r/c.n,c.g/c.n,c.b/c.n]}));
+  const total=opaque+transparent||1;
+  return {
+    transparentFrac:transparent/total,
+    checkerFrac:opaque?checker/opaque:0,
+    saturatedFrac:opaque?saturated/opaque:0,
+    distinct:counts.size,
+    top1Frac:opaque&&top[0]?top[0].n/opaque:0,
+    top2Frac:opaque?top.slice(0,2).reduce((a,c)=>a+c.n,0)/opaque:0,
+    topColors:top.slice(0,2).map(c=>c.color)
+  };
+}
+function isSpriteBackground(b){
+  if(b.transparentFrac>=0.4) return true;      /* already transparent */
+  if(b.top1Frac>=0.60) return true;            /* one flat colour */
+  if(b.top2Frac>=0.72) return true;            /* checkerboard / two-tone */
+  if(b.top1Frac>=0.45 && b.checkerFrac>=0.80) return true;
+  return false;                                /* photo-like: hands off */
+}
+/* Remove background: ONLY for a proven checkerboard/flat sprite background
+   (see analyzeBorder). Flood-fill from the borders through checkerboard
+   pixels (checker mode) or the dominant border colours (flat mode).
+   Interior holes fully enclosed by the subject are kept unless they are
+   real checker regions. A final check reverts everything if what was
+   removed looks like a photo (many colours / much saturation). */
 function removeBackground(data,w,h){
+  const border=analyzeBorder(data,w,h);
+  if(!isSpriteBackground(border)){
+    return {data:new Uint8ClampedArray(data),removed:0,ratio:0,
+      keptOriginal:true,reason:"photo-like",border};
+  }
+  const checkerMode=border.checkerFrac>=0.5;
   const out=new Uint8ClampedArray(data);
-  const corners=[[0,0],[w-1,0],[0,h-1],[w-1,h-1]].map(([x,y])=>{
-    const i=(y*w+x)*4; return [data[i],data[i+1],data[i+2]];
-  });
   const bgLike=(x,y)=>{
     const i=(y*w+x)*4, r=data[i],g=data[i+1],b=data[i+2];
     if(data[i+3]<10) return true;
-    if(isCheckerPixel(r,g,b)) return true;
-    return corners.some(c=>isNearColor(r,g,b,c,26));
+    if(checkerMode && isCheckerPixel(r,g,b)) return true;
+    return border.topColors.some(c=>isNearColor(r,g,b,c,30));
   };
   const seen=new Uint8Array(w*h);
   const stack=new Int32Array(w*h); let sp=0;
@@ -145,22 +196,35 @@ function removeBackground(data,w,h){
     if(y>0)stack[sp++]=p-w;
   }
   /* enclosed checker holes (e.g. between arm and body): clear checker pixels
-     that are not reachable but form large regions — simple pass: any remaining
-     checker pixel whose 4 neighbours are mostly checker/transparent. */
-  for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){
-    const p=y*w+x,i=p*4;
-    if(out[i+3]===0) continue;
-    if(!isCheckerPixel(data[i],data[i+1],data[i+2])) continue;
-    let n=0;
-    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
-      const j=((y+dy)*w+(x+dx))*4;
-      if(out[j+3]===0||isCheckerPixel(data[j],data[j+1],data[j+2])) n++;
+     that are not reachable but form large regions. A real checker hole has
+     BOTH square levels (white AND grey), so require a grey-square neighbour:
+     solid white clothing/fur inside the subject has none and is kept. */
+  /* Iterate: grey squares clear first, then white squares next to the
+     cleared area. Propagation stops at the subject outline, so solid
+     white clothing inside an outline is never reached. */
+  if(checkerMode) for(let pass=0;pass<24;pass++){
+    let changed=0;
+    for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){
+      const p=y*w+x,i=p*4;
+      if(out[i+3]===0) continue;
+      if(!isCheckerPixel(data[i],data[i+1],data[i+2])) continue;
+      let n=0,grey=0,clear=0;
+      for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+        const j=((y+dy)*w+(x+dx))*4;
+        if(out[j+3]===0){n++;clear++;}
+        else if(isCheckerPixel(data[j],data[j+1],data[j+2])) n++;
+        if(data[j+3]>10 && isCheckerPixel(data[j],data[j+1],data[j+2]) &&
+           Math.max(data[j],data[j+1],data[j+2])<225) grey++;
+      }
+      const selfGrey=Math.max(data[i],data[i+1],data[i+2])<225;
+      if(n>=3 && (grey>0||selfGrey||clear>0)){out[i+3]=0;removed++;changed++;}
     }
-    if(n>=3){out[i+3]=0;removed++;}
+    if(!changed) break;
   }
-  /* de-fringe: semi-transparent edge pixels that are bright grey -> fade out */
+  /* de-fringe: grey (not near-white) edge pixels next to transparency fade */
   for(let i=0;i<out.length;i+=4){
-    if(out[i+3]>0 && isCheckerPixel(out[i],out[i+1],out[i+2])){
+    if(out[i+3]>0 && isCheckerPixel(out[i],out[i+1],out[i+2]) &&
+       Math.max(out[i],out[i+1],out[i+2])<232){
       const p=i/4,x=p%w,y=(p/w)|0; let nearClear=false;
       for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
         const nx=x+dx,ny=y+dy;
@@ -170,7 +234,28 @@ function removeBackground(data,w,h){
       if(nearClear) out[i+3]=Math.min(out[i+3],40);
     }
   }
-  return {data:out, removed, ratio: removed/(w*h)};
+  const ratio=removed/(w*h);
+  /* Final safeguard: what we removed must look like a background (one/two
+     colours, mostly low saturation). If it is many-coloured and saturated,
+     we ate a photo subject — revert to the untouched original. */
+  if(ratio>0.02){
+    const seenColors=new Set(); let sat=0,cleared=0;
+    for(let p=0;p<w*h;p++){
+      const i=p*4;
+      if(data[i+3]>10 && out[i+3]===0){
+        cleared++;
+        seenColors.add(((data[i]>>4)<<8)|((data[i+1]>>4)<<4)|(data[i+2]>>4));
+        if(Math.max(data[i],data[i+1],data[i+2])-
+           Math.min(data[i],data[i+1],data[i+2])>70) sat++;
+      }
+    }
+    const satFrac=cleared?sat/cleared:0;
+    if(ratio>0.97 || (seenColors.size>64 && satFrac>0.12)){
+      return {data:new Uint8ClampedArray(data),removed:0,ratio:0,
+        keptOriginal:true,reason:"removal-unsafe",border};
+    }
+  }
+  return {data:out, removed, ratio, keptOriginal:false, border};
 }
 function alphaBounds(data,w,h){
   let minX=w,minY=h,maxX=-1,maxY=-1;
@@ -365,11 +450,7 @@ function processOne(item){
   const w=item.src.width,h=item.src.height;
   const sctx=item.src.getContext("2d");
   const img=sctx.getImageData(0,0,w,h);
-  let {data,ratio}=removeBackground(img.data,w,h);
-  let keptOriginal=false;
-  if(ratio>0.97){ /* photo, not a sprite: background removal ate the subject */
-    data=new Uint8ClampedArray(img.data); ratio=0; keptOriginal=true;
-  }
+  let {data,ratio,keptOriginal,reason}=removeBackground(img.data,w,h);
   const clean=document.createElement("canvas");clean.width=w;clean.height=h;
   clean.getContext("2d").putImageData(new ImageData(data,w,h),0,0);
   const bounds=alphaBounds(data,w,h) || {x:0,y:0,w,h};
@@ -378,7 +459,9 @@ function processOne(item){
   trimmed.getContext("2d").drawImage(clean,bounds.x,bounds.y,bounds.w,bounds.h,0,0,bounds.w,bounds.h);
   item.tags=[];
   if(item.heic) item.tags.push("HEIC converted on-device");
-  item.tags.push(keptOriginal?"kept as-is (not a sprite background)"
+  item.tags.push(keptOriginal
+    ?(reason==="photo-like"?"photo kept as-is (background untouched)"
+      :"kept as-is (removal looked unsafe)")
     :ratio>0.02?`background removed (${Math.round(ratio*100)}%)`:"already transparent");
   if(bounds.w!==w||bounds.h!==h) item.tags.push(`trimmed ${w}×${h} → ${bounds.w}×${bounds.h}`);
   const size=parseInt($("size").value,10);
@@ -498,7 +581,7 @@ stay with whoever created it — check your AI tool's terms before selling.
 }
 
 /* Small public API (also used by the automated browser test). */
-window.PackFix={version:"4",addFiles,loadImageCanvas,isHeicFile,heifBrand,
+window.PackFix={version:"5",addFiles,loadImageCanvas,isHeicFile,heifBrand,
   itemCount:()=>items.length};
 </script>
 </body>
